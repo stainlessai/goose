@@ -6,12 +6,20 @@ import SuspenseLoader from './suspense-loader';
 import { client } from './api/client.gen';
 import { setTelemetryEnabled } from './utils/analytics';
 import { readConfig } from './api';
+import { migrateLocalStorageToSettings } from './utils/migrateLocalStorage';
 
 const App = lazy(() => import('./App'));
 
 const TELEMETRY_CONFIG_KEY = 'GOOSE_TELEMETRY_ENABLED';
 
 (async () => {
+  // Migrate localStorage settings to settings.json (one-time)
+  try {
+    await migrateLocalStorageToSettings();
+  } catch (error) {
+    console.warn('[Settings Migration] Failed to migrate:', error);
+  }
+
   // Check if we're in the launcher view (doesn't need goosed connection)
   const isLauncher = window.location.hash === '#/launcher';
 
