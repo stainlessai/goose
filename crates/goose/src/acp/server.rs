@@ -591,16 +591,21 @@ impl GooseAcpAgent {
 
     // TODO: goose reads Paths::in_state_dir globally (e.g. RequestLog), ignoring this data_dir.
     pub async fn new(options: GooseAcpAgentOptions) -> Result<Self> {
+        // Provider inventory always lives in the SQLite database, regardless of
+        // which session storage backend is active.
+        let sqlite_storage = Arc::new(crate::session::session_manager::SessionStorage::new(
+            options.data_dir.clone(),
+        ));
         let session_manager = Arc::new(SessionManager::new(options.data_dir));
 
         // Eagerly initialize the SQLite pool so it's ready when providers/sessions need it.
-        let storage_clone = session_manager.storage().clone();
+        let storage_clone = sqlite_storage.clone();
         tokio::spawn(async move {
             let _ = storage_clone.pool().await;
         });
 
         let permission_manager = Arc::new(PermissionManager::new(options.config_dir.clone()));
-        let provider_inventory = ProviderInventoryService::new(session_manager.storage().clone());
+        let provider_inventory = ProviderInventoryService::new(sqlite_storage);
         let agent_config = AgentConfig::new(
             Arc::clone(&session_manager),
             Arc::clone(&permission_manager),

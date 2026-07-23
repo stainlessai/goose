@@ -5,8 +5,8 @@ use rmcp::model::Role;
 use sqlx::{Pool, Sqlite};
 use std::collections::HashMap;
 
-const LAST_MESSAGE_SNIPPET_MAX_CHARS: usize = 128;
-const RECENT_MESSAGE_SNIPPET_SCAN_LIMIT: usize = 8;
+pub(crate) const LAST_MESSAGE_SNIPPET_MAX_CHARS: usize = 128;
+pub(crate) const RECENT_MESSAGE_SNIPPET_SCAN_LIMIT: usize = 8;
 
 #[derive(Debug, sqlx::FromRow)]
 struct RecentMessageRow {
@@ -126,7 +126,7 @@ fn message_from_recent_row(row: RecentMessageRow) -> Result<Option<Message>> {
 /// and newlines are collapsed to single spaces, and the result includes at most
 /// `max_chars` characters of content; if truncated, a trailing `…` is appended
 /// so it can be rendered verbatim by clients.
-fn message_snippet(message: &Message, max_chars: usize) -> Option<String> {
+pub(crate) fn message_snippet(message: &Message, max_chars: usize) -> Option<String> {
     if !message.metadata.user_visible {
         return None;
     }
@@ -509,7 +509,7 @@ mod tests {
         .await
         .unwrap();
 
-        let pool = sm.storage().pool().await.unwrap();
+        let pool = sm.sqlite_storage().unwrap().pool().await.unwrap();
         sqlx::query(
             r#"
             INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)

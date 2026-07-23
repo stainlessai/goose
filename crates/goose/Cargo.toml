@@ -11,6 +11,7 @@ description.workspace = true
 [features]
 default = []
 telemetry = []
+mongodb-storage = ["dep:mongodb"]
 otel = [
     "dep:tracing-opentelemetry",
     "dep:opentelemetry",
@@ -142,6 +143,7 @@ rand = { workspace = true }
 tokio-cron-scheduler = { version = "0.15", default-features = false }
 urlencoding = { workspace = true }
 v_htmlescape = { version = "0.17", default-features = false, features = ["std"] }
+mongodb = { version = "2.8", optional = true }
 sqlx = { version = "0.8.5", default-features = false, features = [
     "runtime-tokio",
     "sqlite",

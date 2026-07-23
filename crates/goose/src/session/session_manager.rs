@@ -9,7 +9,9 @@ use crate::session::extension_data::ExtensionData;
 use crate::session::session_naming::{
     generate_session_name, MSG_COUNT_FOR_SESSION_NAME_GENERATION,
 };
+use crate::session::storage_backend::{MetadataUpdater, SessionStorageBackend, SessionUpdate};
 use anyhow::Result;
+use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use goose_providers::conversation::token_usage::Usage;
 use goose_providers::model::ModelConfig;
@@ -53,8 +55,26 @@ pub enum SessionType {
     Acp,
 }
 
-static SESSION_STORAGE: LazyLock<Arc<SessionStorage>> =
-    LazyLock::new(|| Arc::new(SessionStorage::new(Paths::data_dir())));
+static SESSION_STORAGE: LazyLock<Arc<dyn SessionStorageBackend>> =
+    LazyLock::new(|| create_storage_backend(Paths::data_dir()));
+
+/// Select the session storage backend at runtime via `GOOSE_SESSION_STORAGE`.
+/// Defaults to the embedded SQLite storage in `data_dir`.
+fn create_storage_backend(data_dir: PathBuf) -> Arc<dyn SessionStorageBackend> {
+    match std::env::var("GOOSE_SESSION_STORAGE").as_deref() {
+        Ok("mongodb") => {
+            #[cfg(feature = "mongodb-storage")]
+            {
+                Arc::new(crate::session::mongodb_storage::MongoDbSessionStorage::new())
+            }
+            #[cfg(not(feature = "mongodb-storage"))]
+            panic!(
+                "GOOSE_SESSION_STORAGE=mongodb requires goose to be built with the mongodb-storage feature"
+            )
+        }
+        _ => Arc::new(SessionStorage::new(data_dir)),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -312,23 +332,23 @@ impl<'a> SessionUpdateBuilder<'a> {
 }
 
 pub struct SessionManager {
-    storage: Arc<SessionStorage>,
+    storage: Arc<dyn SessionStorageBackend>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SessionListCursor {
+pub struct SessionListCursor {
     pub(crate) sort_at: DateTime<Utc>,
     pub(crate) session_id: String,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct SessionListPage {
+pub struct SessionListPage {
     pub(crate) sessions: Vec<Session>,
     pub(crate) next_cursor: Option<SessionListCursor>,
 }
 
 #[derive(Debug, Default, Clone)]
-pub(crate) struct SessionListFilters<'a> {
+pub struct SessionListFilters<'a> {
     pub(crate) types: Option<&'a [SessionType]>,
     pub(crate) working_dir: Option<&'a Path>,
     pub(crate) keyword: Option<&'a str>,
@@ -336,7 +356,7 @@ pub(crate) struct SessionListFilters<'a> {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct SessionListPageQuery<'a> {
+pub struct SessionListPageQuery<'a> {
     pub(crate) filters: SessionListFilters<'a>,
     pub(crate) cursor: Option<&'a SessionListCursor>,
     pub(crate) page_size: usize,
@@ -393,7 +413,7 @@ pub struct SessionNameUpdate {
 impl SessionManager {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
-            storage: Arc::new(SessionStorage::new(data_dir)),
+            storage: create_storage_backend(data_dir),
         }
     }
 
@@ -403,8 +423,11 @@ impl SessionManager {
         }
     }
 
-    pub fn storage(&self) -> &Arc<SessionStorage> {
-        &self.storage
+    /// Access the concrete SQLite storage, if that is the active backend.
+    /// Used by tests and SQLite-only plumbing; backend-agnostic code should
+    /// go through the `SessionManager` methods instead.
+    pub fn sqlite_storage(&self) -> Option<&SessionStorage> {
+        self.storage.as_any().downcast_ref::<SessionStorage>()
     }
 
     pub async fn create_session(
@@ -428,7 +451,47 @@ impl SessionManager {
     }
 
     async fn apply_update_inner(&self, builder: SessionUpdateBuilder<'_>) -> Result<()> {
-        self.storage.apply_update(builder).await
+        let SessionUpdateBuilder {
+            session_manager: _,
+            session_id,
+            name,
+            user_set_name,
+            session_type,
+            working_dir,
+            extension_data,
+            usage,
+            accumulated_usage,
+            accumulated_cost,
+            schedule_id,
+            recipe,
+            user_recipe_values,
+            provider_name,
+            model_config,
+            goose_mode,
+            archived_at,
+            project_id,
+            parent_session_id,
+        } = builder;
+        let update = SessionUpdate {
+            name,
+            user_set_name,
+            session_type,
+            working_dir,
+            extension_data,
+            usage,
+            accumulated_usage,
+            accumulated_cost,
+            schedule_id,
+            recipe,
+            user_recipe_values,
+            provider_name,
+            model_config,
+            goose_mode,
+            archived_at,
+            project_id,
+            parent_session_id,
+        };
+        self.storage.apply_update(&session_id, update).await
     }
 
     pub async fn add_message(&self, id: &str, message: &Message) -> Result<()> {
@@ -440,14 +503,16 @@ impl SessionManager {
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<Session>> {
-        self.storage.list_sessions().await
+        self.storage
+            .list_sessions_by_types(Some(&[SessionType::User, SessionType::Scheduled]))
+            .await
     }
 
     pub async fn list_sessions_by_types(&self, types: &[SessionType]) -> Result<Vec<Session>> {
         self.storage.list_sessions_by_types(Some(types)).await
     }
 
-    pub(crate) async fn list_sessions_paged(
+    pub async fn list_sessions_paged(
         &self,
         query: SessionListPageQuery<'_>,
     ) -> Result<SessionListPage> {
@@ -486,7 +551,8 @@ impl SessionManager {
     }
 
     pub async fn export_session(&self, id: &str) -> Result<String> {
-        self.storage.export_session(id).await
+        let session = self.get_session(id, true).await?;
+        serde_json::to_string_pretty(&session).map_err(Into::into)
     }
 
     pub async fn import_session(
@@ -494,13 +560,80 @@ impl SessionManager {
         json: &str,
         session_type_override: Option<SessionType>,
     ) -> Result<Session> {
-        self.storage
-            .import_session(self, json, session_type_override)
-            .await
+        let normalized = super::import_formats::convert_to_goose_session_json(json)?;
+        let import: Session = serde_json::from_str(&normalized)?;
+
+        let session = self
+            .create_session(
+                import.working_dir.clone(),
+                import.name.clone(),
+                session_type_override.unwrap_or(import.session_type),
+                import.goose_mode,
+            )
+            .await?;
+
+        let mut builder = self
+            .update(&session.id)
+            .extension_data(import.extension_data)
+            .usage(import.usage)
+            .accumulated_usage(import.accumulated_usage)
+            .accumulated_cost(import.accumulated_cost)
+            .schedule_id(import.schedule_id)
+            .recipe(import.recipe)
+            .user_recipe_values(import.user_recipe_values);
+
+        if import.user_set_name {
+            builder = builder.user_provided_name(import.name.clone());
+        }
+
+        builder.apply().await?;
+
+        if let Some(conversation) = import.conversation {
+            self.replace_conversation(&session.id, &conversation)
+                .await?;
+        }
+
+        self.get_session(&session.id, true).await
     }
 
     pub async fn copy_session(&self, session_id: &str, new_name: String) -> Result<Session> {
-        self.storage.copy_session(self, session_id, new_name).await
+        let original_session = self.get_session(session_id, true).await?;
+
+        let new_session = self
+            .create_session(
+                original_session.working_dir.clone(),
+                new_name,
+                original_session.session_type,
+                original_session.goose_mode,
+            )
+            .await?;
+
+        let mut builder = self
+            .update(&new_session.id)
+            .extension_data(original_session.extension_data)
+            .schedule_id(original_session.schedule_id)
+            .recipe(original_session.recipe)
+            .user_recipe_values(original_session.user_recipe_values);
+
+        if let Some(project_id) = original_session.project_id {
+            builder = builder.project_id(Some(project_id));
+        }
+        if let Some(provider_name) = original_session.provider_name {
+            builder = builder.provider_name(provider_name);
+        }
+        if let Some(model_config) = original_session.model_config {
+            builder = builder.model_config(model_config);
+        }
+        builder = builder.goose_mode(original_session.goose_mode);
+
+        builder.apply().await?;
+
+        if let Some(conversation) = original_session.conversation {
+            self.replace_conversation(&new_session.id, &conversation)
+                .await?;
+        }
+
+        self.get_session(&new_session.id, true).await
     }
 
     pub async fn truncate_conversation(&self, session_id: &str, timestamp: i64) -> Result<()> {
@@ -620,11 +753,13 @@ impl SessionManager {
     pub async fn update_message_metadata<F>(&self, id: &str, message_id: &str, f: F) -> Result<()>
     where
         F: FnOnce(
-            crate::conversation::message::MessageMetadata,
-        ) -> crate::conversation::message::MessageMetadata,
+                crate::conversation::message::MessageMetadata,
+            ) -> crate::conversation::message::MessageMetadata
+            + Send
+            + 'static,
     {
         self.storage
-            .update_message_metadata(id, message_id, f)
+            .update_message_metadata(id, message_id, Box::new(f))
             .await
     }
 
@@ -658,7 +793,7 @@ pub(crate) fn role_to_string(role: &Role) -> &'static str {
     }
 }
 
-fn message_timestamp_to_datetime(timestamp: i64) -> Option<DateTime<Utc>> {
+pub(crate) fn message_timestamp_to_datetime(timestamp: i64) -> Option<DateTime<Utc>> {
     let timestamp = if timestamp > MILLISECOND_TIMESTAMP_THRESHOLD {
         timestamp / 1000
     } else {
@@ -1588,7 +1723,7 @@ impl SessionStorage {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn apply_update(&self, builder: SessionUpdateBuilder<'_>) -> Result<()> {
+    async fn apply_update(&self, session_id: &str, update: SessionUpdate) -> Result<()> {
         let mut updates = Vec::new();
         let mut query = String::from("UPDATE sessions SET ");
 
@@ -1605,32 +1740,32 @@ impl SessionStorage {
             };
         }
 
-        add_update!(builder.name, "name");
-        add_update!(builder.user_set_name, "user_set_name");
-        add_update!(builder.session_type, "session_type");
-        add_update!(builder.working_dir, "working_dir");
-        add_update!(builder.extension_data, "extension_data");
-        add_update!(builder.usage, "total_tokens");
-        add_update!(builder.usage, "input_tokens");
-        add_update!(builder.usage, "output_tokens");
-        add_update!(builder.usage, "cache_read_tokens");
-        add_update!(builder.usage, "cache_write_tokens");
-        add_update!(builder.accumulated_usage, "accumulated_total_tokens");
-        add_update!(builder.accumulated_usage, "accumulated_input_tokens");
-        add_update!(builder.accumulated_usage, "accumulated_output_tokens");
-        add_update!(builder.accumulated_usage, "accumulated_cache_read_tokens");
-        add_update!(builder.accumulated_usage, "accumulated_cache_write_tokens");
-        add_update!(builder.accumulated_cost, "accumulated_cost");
-        add_update!(builder.schedule_id, "schedule_id");
-        add_update!(builder.recipe, "recipe_json");
-        add_update!(builder.user_recipe_values, "user_recipe_values_json");
-        add_update!(builder.provider_name, "provider_name");
-        add_update!(builder.model_config, "model_config_json");
-        add_update!(builder.goose_mode, "goose_mode");
-        add_update!(builder.archived_at, "archived_at");
+        add_update!(update.name, "name");
+        add_update!(update.user_set_name, "user_set_name");
+        add_update!(update.session_type, "session_type");
+        add_update!(update.working_dir, "working_dir");
+        add_update!(update.extension_data, "extension_data");
+        add_update!(update.usage, "total_tokens");
+        add_update!(update.usage, "input_tokens");
+        add_update!(update.usage, "output_tokens");
+        add_update!(update.usage, "cache_read_tokens");
+        add_update!(update.usage, "cache_write_tokens");
+        add_update!(update.accumulated_usage, "accumulated_total_tokens");
+        add_update!(update.accumulated_usage, "accumulated_input_tokens");
+        add_update!(update.accumulated_usage, "accumulated_output_tokens");
+        add_update!(update.accumulated_usage, "accumulated_cache_read_tokens");
+        add_update!(update.accumulated_usage, "accumulated_cache_write_tokens");
+        add_update!(update.accumulated_cost, "accumulated_cost");
+        add_update!(update.schedule_id, "schedule_id");
+        add_update!(update.recipe, "recipe_json");
+        add_update!(update.user_recipe_values, "user_recipe_values_json");
+        add_update!(update.provider_name, "provider_name");
+        add_update!(update.model_config, "model_config_json");
+        add_update!(update.goose_mode, "goose_mode");
+        add_update!(update.archived_at, "archived_at");
 
-        add_update!(builder.project_id, "project_id");
-        add_update!(builder.parent_session_id, "parent_session_id");
+        add_update!(update.project_id, "project_id");
+        add_update!(update.parent_session_id, "parent_session_id");
 
         if updates.is_empty() {
             return Ok(());
@@ -1641,22 +1776,22 @@ impl SessionStorage {
 
         let mut q = sqlx::query(&query);
 
-        if let Some(name) = builder.name {
+        if let Some(name) = update.name {
             q = q.bind(name);
         }
-        if let Some(user_set_name) = builder.user_set_name {
+        if let Some(user_set_name) = update.user_set_name {
             q = q.bind(user_set_name);
         }
-        if let Some(session_type) = builder.session_type {
+        if let Some(session_type) = update.session_type {
             q = q.bind(session_type.to_string());
         }
-        if let Some(wd) = builder.working_dir {
+        if let Some(wd) = update.working_dir {
             q = q.bind(wd.to_string_lossy().to_string());
         }
-        if let Some(ed) = builder.extension_data {
+        if let Some(ed) = update.extension_data {
             q = q.bind(serde_json::to_string(&ed)?);
         }
-        if let Some(u) = builder.usage {
+        if let Some(u) = update.usage {
             q = q
                 .bind(u.total_tokens)
                 .bind(u.input_tokens)
@@ -1664,7 +1799,7 @@ impl SessionStorage {
                 .bind(u.cache_read_input_tokens)
                 .bind(u.cache_write_input_tokens);
         }
-        if let Some(u) = builder.accumulated_usage {
+        if let Some(u) = update.accumulated_usage {
             q = q
                 .bind(u.total_tokens)
                 .bind(u.input_tokens)
@@ -1672,52 +1807,52 @@ impl SessionStorage {
                 .bind(u.cache_read_input_tokens)
                 .bind(u.cache_write_input_tokens);
         }
-        if let Some(ac) = builder.accumulated_cost {
+        if let Some(ac) = update.accumulated_cost {
             q = q.bind(ac);
         }
-        if let Some(sid) = builder.schedule_id {
+        if let Some(sid) = update.schedule_id {
             q = q.bind(sid);
         }
-        if let Some(recipe) = builder.recipe {
+        if let Some(recipe) = update.recipe {
             let recipe_json = recipe.map(|r| serde_json::to_string(&r)).transpose()?;
             q = q.bind(recipe_json);
         }
-        if let Some(user_recipe_values) = builder.user_recipe_values {
+        if let Some(user_recipe_values) = update.user_recipe_values {
             let user_recipe_values_json = user_recipe_values
                 .map(|urv| serde_json::to_string(&urv))
                 .transpose()?;
             q = q.bind(user_recipe_values_json);
         }
-        if let Some(provider_name) = builder.provider_name {
+        if let Some(provider_name) = update.provider_name {
             q = q.bind(provider_name);
         }
-        if let Some(model_config) = builder.model_config {
+        if let Some(model_config) = update.model_config {
             let model_config_json = model_config
                 .map(|mc| serde_json::to_string(&mc))
                 .transpose()?;
             q = q.bind(model_config_json);
         }
-        if let Some(goose_mode) = builder.goose_mode {
+        if let Some(goose_mode) = update.goose_mode {
             q = q.bind(goose_mode.to_string());
         }
-        if let Some(ref archived_at) = builder.archived_at {
+        if let Some(ref archived_at) = update.archived_at {
             q = q.bind(archived_at.as_ref());
         }
 
-        if let Some(ref project_id) = builder.project_id {
+        if let Some(ref project_id) = update.project_id {
             q = q.bind(project_id.as_ref());
         }
-        if let Some(ref parent_session_id) = builder.parent_session_id {
+        if let Some(ref parent_session_id) = update.parent_session_id {
             q = q.bind(parent_session_id.as_ref());
         }
 
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        q = q.bind(&builder.session_id);
+        q = q.bind(session_id);
         let result = q.execute(&mut *tx).await?;
 
         if result.rows_affected() == 0 {
-            return Err(anyhow::anyhow!("Session not found: {}", builder.session_id));
+            return Err(anyhow::anyhow!("Session not found: {}", session_id));
         }
 
         tx.commit().await?;
@@ -2004,11 +2139,6 @@ impl SessionStorage {
         })
     }
 
-    async fn list_sessions(&self) -> Result<Vec<Session>> {
-        self.list_sessions_by_types(Some(&[SessionType::User, SessionType::Scheduled]))
-            .await
-    }
-
     async fn delete_session(&self, session_id: &str) -> Result<()> {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -2249,98 +2379,6 @@ impl SessionStorage {
         })
     }
 
-    async fn export_session(&self, id: &str) -> Result<String> {
-        let session = self.get_session(id, true).await?;
-        serde_json::to_string_pretty(&session).map_err(Into::into)
-    }
-
-    async fn import_session(
-        &self,
-        session_manager: &SessionManager,
-        json: &str,
-        session_type_override: Option<SessionType>,
-    ) -> Result<Session> {
-        let normalized = super::import_formats::convert_to_goose_session_json(json)?;
-        let import: Session = serde_json::from_str(&normalized)?;
-
-        let session = self
-            .create_session(
-                import.working_dir.clone(),
-                import.name.clone(),
-                session_type_override.unwrap_or(import.session_type),
-                import.goose_mode,
-            )
-            .await?;
-
-        let mut builder = session_manager
-            .update(&session.id)
-            .extension_data(import.extension_data)
-            .usage(import.usage)
-            .accumulated_usage(import.accumulated_usage)
-            .accumulated_cost(import.accumulated_cost)
-            .schedule_id(import.schedule_id)
-            .recipe(import.recipe)
-            .user_recipe_values(import.user_recipe_values);
-
-        if import.user_set_name {
-            builder = builder.user_provided_name(import.name.clone());
-        }
-
-        builder.apply().await?;
-
-        if let Some(conversation) = import.conversation {
-            self.replace_conversation(&session.id, &conversation)
-                .await?;
-        }
-
-        self.get_session(&session.id, true).await
-    }
-
-    async fn copy_session(
-        &self,
-        session_manager: &SessionManager,
-        session_id: &str,
-        new_name: String,
-    ) -> Result<Session> {
-        let original_session = self.get_session(session_id, true).await?;
-
-        let new_session = self
-            .create_session(
-                original_session.working_dir.clone(),
-                new_name,
-                original_session.session_type,
-                original_session.goose_mode,
-            )
-            .await?;
-
-        let mut builder = session_manager
-            .update(&new_session.id)
-            .extension_data(original_session.extension_data)
-            .schedule_id(original_session.schedule_id)
-            .recipe(original_session.recipe)
-            .user_recipe_values(original_session.user_recipe_values);
-
-        if let Some(project_id) = original_session.project_id {
-            builder = builder.project_id(Some(project_id));
-        }
-        if let Some(provider_name) = original_session.provider_name {
-            builder = builder.provider_name(provider_name);
-        }
-        if let Some(model_config) = original_session.model_config {
-            builder = builder.model_config(model_config);
-        }
-        builder = builder.goose_mode(original_session.goose_mode);
-
-        builder.apply().await?;
-
-        if let Some(conversation) = original_session.conversation {
-            self.replace_conversation(&new_session.id, &conversation)
-                .await?;
-        }
-
-        self.get_session(&new_session.id, true).await
-    }
-
     async fn truncate_conversation(&self, session_id: &str, timestamp: i64) -> Result<()> {
         let pool = self.pool().await?;
         sqlx::query("DELETE FROM messages WHERE session_id = ? AND created_timestamp >= ?")
@@ -2509,9 +2547,146 @@ impl SessionStorage {
     }
 }
 
+#[async_trait]
+impl SessionStorageBackend for SessionStorage {
+    async fn create_session(
+        &self,
+        working_dir: PathBuf,
+        name: String,
+        session_type: SessionType,
+        goose_mode: GooseMode,
+    ) -> Result<Session> {
+        SessionStorage::create_session(self, working_dir, name, session_type, goose_mode).await
+    }
+
+    async fn get_session(&self, id: &str, include_messages: bool) -> Result<Session> {
+        SessionStorage::get_session(self, id, include_messages).await
+    }
+
+    async fn apply_update(&self, session_id: &str, update: SessionUpdate) -> Result<()> {
+        SessionStorage::apply_update(self, session_id, update).await
+    }
+
+    async fn delete_session(&self, id: &str) -> Result<()> {
+        SessionStorage::delete_session(self, id).await
+    }
+
+    async fn list_sessions_by_types(&self, types: Option<&[SessionType]>) -> Result<Vec<Session>> {
+        SessionStorage::list_sessions_by_types(self, types).await
+    }
+
+    async fn list_sessions_paged(
+        &self,
+        query: SessionListPageQuery<'_>,
+    ) -> Result<SessionListPage> {
+        SessionStorage::list_sessions_paged(self, query).await
+    }
+
+    async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
+        SessionStorage::add_message(self, session_id, message).await
+    }
+
+    async fn replace_conversation(
+        &self,
+        session_id: &str,
+        conversation: &Conversation,
+    ) -> Result<()> {
+        SessionStorage::replace_conversation(self, session_id, conversation).await
+    }
+
+    async fn truncate_conversation(&self, session_id: &str, timestamp: i64) -> Result<()> {
+        SessionStorage::truncate_conversation(self, session_id, timestamp).await
+    }
+
+    async fn truncate_conversation_from_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<()> {
+        SessionStorage::truncate_conversation_from_message(self, session_id, message_id).await
+    }
+
+    async fn update_message_metadata(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        update: MetadataUpdater,
+    ) -> Result<()> {
+        SessionStorage::update_message_metadata(self, session_id, message_id, update).await
+    }
+
+    async fn update_tool_request_meta(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        tool_call_id: &str,
+        patch: serde_json::Value,
+    ) -> Result<()> {
+        SessionStorage::update_tool_request_meta(self, session_id, message_id, tool_call_id, patch)
+            .await
+    }
+
+    async fn get_insights(&self, types: &[SessionType]) -> Result<SessionInsights> {
+        SessionStorage::get_insights(self, types).await
+    }
+
+    async fn record_usage_metrics(
+        &self,
+        session_id: &str,
+        schedule_id: Option<String>,
+        current_usage: Usage,
+        model: &str,
+        ledger: &MessageUsage,
+    ) -> Result<()> {
+        SessionStorage::record_usage_metrics(
+            self,
+            session_id,
+            schedule_id,
+            current_usage,
+            model,
+            ledger,
+        )
+        .await
+    }
+
+    async fn get_session_usage_totals(&self, session_id: &str) -> Result<SessionUsageTotals> {
+        SessionStorage::get_session_usage_totals(self, session_id).await
+    }
+
+    async fn search_chat_history(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        after_date: Option<chrono::DateTime<chrono::Utc>>,
+        before_date: Option<chrono::DateTime<chrono::Utc>>,
+        exclude_session_id: Option<String>,
+        session_types: Vec<SessionType>,
+    ) -> Result<crate::session::chat_history_search::ChatRecallResults> {
+        SessionStorage::search_chat_history(
+            self,
+            query,
+            limit,
+            after_date,
+            before_date,
+            exclude_session_id,
+            session_types,
+        )
+        .await
+    }
+
+    async fn health_check(&self) -> Result<()> {
+        self.pool().await?;
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 /// Merge a JSON object `patch` into an existing optional object value,
 /// preserving keys not present in the patch.
-fn merge_tool_meta(
+pub(crate) fn merge_tool_meta(
     existing: Option<serde_json::Value>,
     patch: &serde_json::Value,
 ) -> serde_json::Value {
@@ -2627,7 +2802,7 @@ mod tests {
         session_ids: &[String],
         updated_at: &str,
     ) {
-        let pool = sm.storage().pool().await.unwrap();
+        let pool = sm.sqlite_storage().unwrap().pool().await.unwrap();
         let updated_at = chrono::DateTime::parse_from_rfc3339(updated_at).unwrap();
         let timestamp = updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
 
@@ -2646,7 +2821,7 @@ mod tests {
             .await
             .unwrap();
 
-        let pool = sm.storage().pool().await.unwrap();
+        let pool = sm.sqlite_storage().unwrap().pool().await.unwrap();
         let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
         let timestamp_string = timestamp.format("%Y-%m-%d %H:%M:%S").to_string();
 
@@ -2671,7 +2846,7 @@ mod tests {
             .await
             .unwrap();
 
-        let pool = sm.storage().pool().await.unwrap();
+        let pool = sm.sqlite_storage().unwrap().pool().await.unwrap();
         let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
         let timestamp_string = timestamp.format("%Y-%m-%d %H:%M:%S").to_string();
 
@@ -2692,7 +2867,7 @@ mod tests {
         message_id: &str,
         timestamp: &str,
     ) {
-        let pool = sm.storage().pool().await.unwrap();
+        let pool = sm.sqlite_storage().unwrap().pool().await.unwrap();
         let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
         let timestamp_string = timestamp.format("%Y-%m-%d %H:%M:%S").to_string();
 
@@ -3131,7 +3306,7 @@ mod tests {
             .await
             .unwrap();
 
-        let pool = session_manager.storage().pool.clone();
+        let pool = session_manager.sqlite_storage().unwrap().pool.clone();
 
         let results = run_lock_upgrade_race(pool.clone(), session.id.clone(), "BEGIN", true).await;
         assert!(
@@ -3815,7 +3990,7 @@ mod tests {
             .await
             .unwrap();
 
-        let pool = &sm.storage().pool;
+        let pool = &sm.sqlite_storage().unwrap().pool;
         sqlx::query("UPDATE sessions SET goose_mode = 'garbage' WHERE id = ?")
             .bind(&session.id)
             .execute(pool)
@@ -3886,12 +4061,22 @@ mod tests {
         pool.close().await;
 
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        sm.storage().pool().await.unwrap(); // Triggers migration
+        sm.sqlite_storage().unwrap().pool().await.unwrap(); // Triggers migration
 
-        let user_session = sm.storage().get_session("user_id", false).await.unwrap();
+        let user_session = sm
+            .sqlite_storage()
+            .unwrap()
+            .get_session("user_id", false)
+            .await
+            .unwrap();
         assert_eq!(user_session.session_type, SessionType::User);
 
-        let acp_session = sm.storage().get_session("acp_id", false).await.unwrap();
+        let acp_session = sm
+            .sqlite_storage()
+            .unwrap()
+            .get_session("acp_id", false)
+            .await
+            .unwrap();
         assert_eq!(acp_session.session_type, SessionType::Acp);
     }
 
@@ -3950,7 +4135,7 @@ mod tests {
         pool.close().await;
 
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        sm.storage().pool().await.unwrap(); // Triggers migration
+        sm.sqlite_storage().unwrap().pool().await.unwrap(); // Triggers migration
 
         let usage =
             Usage::new(Some(8000), Some(500), None).with_cache_tokens(Some(5000), Some(1000));
@@ -3998,7 +4183,7 @@ mod tests {
         session_id: &str,
         usage: &MessageUsage,
     ) -> Result<()> {
-        let pool = sm.storage().pool().await?;
+        let pool = sm.sqlite_storage().unwrap().pool().await?;
         let mut tx = pool.begin().await?;
         insert_usage_ledger_row(&mut tx, session_id, None, usage).await?;
         tx.commit().await?;
@@ -4215,7 +4400,7 @@ mod tests {
             .await
             .unwrap();
 
-        let pool = sm.storage().pool().await.unwrap();
+        let pool = sm.sqlite_storage().unwrap().pool().await.unwrap();
         sqlx::query("DELETE FROM messages WHERE session_id = ?")
             .bind(&id)
             .execute(pool)
