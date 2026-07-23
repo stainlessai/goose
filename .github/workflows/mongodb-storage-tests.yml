@@ -1,0 +1,50 @@
+# Fork-specific workflow (stainlessai/goose): runs the MongoDB session storage
+# backend tests against a real MongoDB service container. Kept separate from
+# ci.yml so upstream syncs don't conflict.
+name: MongoDB Storage Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/goose/src/session/**"
+      - "crates/goose/Cargo.toml"
+      - ".github/workflows/mongodb-storage-tests.yml"
+  pull_request:
+    paths:
+      - "crates/goose/src/session/**"
+      - "crates/goose/Cargo.toml"
+      - ".github/workflows/mongodb-storage-tests.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mongodb-storage-tests:
+    name: MongoDB Storage Backend Tests
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:6
+        ports:
+          - 27017:27017
+    env:
+      GOOSE_MONGODB_URI: mongodb://localhost:27017
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run MongoDB storage tests
+        run: |
+          cargo test -p goose --features mongodb-storage --lib mongodb_storage::tests -- --nocapture 2>&1 | tee test-output.log
+          # The tests silently skip when GOOSE_MONGODB_URI is unset or unusable;
+          # fail loudly if that happened here.
+          if grep -q "Skipping: GOOSE_MONGODB_URI not set" test-output.log; then
+            echo "::error::MongoDB tests were skipped — GOOSE_MONGODB_URI not visible to tests"
+            exit 1
+          fi
