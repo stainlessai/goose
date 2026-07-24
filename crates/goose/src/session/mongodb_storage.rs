@@ -97,6 +97,12 @@ fn regex_escape(term: &str) -> String {
     escaped
 }
 
+/// True when the error is MongoDB's IndexKeySpecsConflict (code 86): an
+/// existing index has the same name but different options.
+fn is_index_key_specs_conflict(e: &mongodb::error::Error) -> bool {
+    matches!(&*e.kind, mongodb::error::ErrorKind::Command(c) if c.code == 86)
+}
+
 /// Aggregation expression normalizing a message `created` value to seconds.
 fn normalized_created_expr(field: &str) -> Document {
     doc! {
@@ -259,10 +265,7 @@ impl MongoDbSessionStorage {
                 None,
             )
             .await?;
-        handles
-            .messages
-            .create_index(IndexModel::builder().keys(doc! { "id": 1 }).build(), None)
-            .await?;
+        Self::create_message_id_index(&handles.messages).await?;
         handles
             .messages
             .create_index(
@@ -292,6 +295,25 @@ impl MongoDbSessionStorage {
         .await?;
 
         Ok(())
+    }
+
+    /// Create the messages `id` index, migrating away from schema v1's unique
+    /// version. Upstream's SQLite schema allows duplicate `message_id` rows
+    /// (`update_tool_request_meta` iterates over them), so the index must be
+    /// non-unique; MongoDB refuses to redefine an index with the same name and
+    /// different options (IndexKeySpecsConflict, code 86), so drop and
+    /// recreate when a database created by the old backend is encountered.
+    async fn create_message_id_index(messages: &Collection<Document>) -> Result<()> {
+        let index = || IndexModel::builder().keys(doc! { "id": 1 }).build();
+        match messages.create_index(index(), None).await {
+            Ok(_) => Ok(()),
+            Err(e) if is_index_key_specs_conflict(&e) => {
+                messages.drop_index("id_1", None).await?;
+                messages.create_index(index(), None).await?;
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Generate a unique session ID using an atomic counter, matching SQLite's
@@ -1512,6 +1534,54 @@ mod tests {
 
     fn text_message(id: &str, role: Role, created: i64, text: &str) -> Message {
         Message::new(role, created, vec![MessageContent::text(text)]).with_id(id.to_string())
+    }
+
+    #[tokio::test]
+    async fn test_connect_migrates_schema_v1_unique_message_id_index() {
+        let Some(uri) = std::env::var("GOOSE_MONGODB_URI").ok() else {
+            eprintln!("Skipping: GOOSE_MONGODB_URI not set");
+            return;
+        };
+        let db_name = format!(
+            "goose_test_{}",
+            uuid::Uuid::new_v4().to_string().replace('-', "")
+        );
+
+        // Simulate a database created by the schema v1 backend, which made the
+        // messages `id` index unique.
+        let client = Client::with_uri_str(&uri).await.unwrap();
+        let messages: Collection<Document> = client.database(&db_name).collection("messages");
+        messages
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "id": 1 })
+                    .options(IndexOptions::builder().unique(true).build())
+                    .build(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Connecting must not fail with IndexKeySpecsConflict...
+        let storage = MongoDbSessionStorage::connect(&uri, &db_name, "sessions", "messages")
+            .await
+            .expect("connect should migrate the conflicting index");
+
+        // ...and the index must now be non-unique: duplicate message ids are
+        // legal, matching the SQLite schema.
+        let session = create_test_session(&storage, "/tmp", "Migrated", SessionType::User).await;
+        storage
+            .add_message(&session.id, &text_message("dup", Role::User, 1000, "one"))
+            .await
+            .unwrap();
+        storage
+            .add_message(&session.id, &text_message("dup", Role::User, 2000, "two"))
+            .await
+            .unwrap();
+        let conv = storage.get_conversation(&session.id).await.unwrap();
+        assert_eq!(conv.messages().len(), 2);
+
+        teardown(&storage).await;
     }
 
     #[tokio::test]
